@@ -27,10 +27,10 @@ class Notifier(private val context: Context) {
         )
     }
 
-    fun progress(left: Int): Notification = builder(PROGRESS)
+    fun progress(left: Int, percent: Int): Notification = builder(PROGRESS)
         .setContentTitle("Отправляю в Telegram")
         .setContentText("Осталось: ${shotsText(left)}")
-        .setProgress(0, 0, true)
+        .setProgress(100, percent, percent == 0)
         .setOngoing(true)
         .build()
 

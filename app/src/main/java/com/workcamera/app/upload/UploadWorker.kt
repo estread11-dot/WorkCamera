@@ -10,8 +10,10 @@ import com.workcamera.app.queue.UploadEngine.Outcome
 import com.workcamera.app.queue.shotCount
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 class UploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
@@ -19,8 +21,10 @@ class UploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker
     private val app = context.applicationContext as App
 
     override suspend fun doWork(): Result = coroutineScope {
+        app.connect()
         val notification = launch { showProgress() }
         val outcome = app.engine.drain()
+        if (outcome == Outcome.DONE) app.account.eraseCache()
         notification.cancel()
         app.notifier.reportProblems(app.queue.state.value)
         if (outcome == Outcome.RETRY) Result.retry() else Result.success()
@@ -28,15 +32,19 @@ class UploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker
 
     override suspend fun getForegroundInfo() = ForegroundInfo(
         Notifier.PROGRESS_ID,
-        app.notifier.progress(app.queue.state.value.waiting.shotCount()),
+        app.notifier.progress(app.queue.state.value.waiting.shotCount(), app.engine.sending.value?.percent ?: 0),
         ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
     )
 
     /** Пока видно уведомление, Android не прерывает отправку, даже если приложение закрыли. */
     private suspend fun showProgress() {
         try {
-            app.queue.state.map { it.waiting.shotCount() }.distinctUntilChanged().collect { left ->
+            combine(app.queue.state, app.engine.sending) { queue, sending ->
+                queue.waiting.shotCount() to sending?.percent
+            }.distinctUntilChanged().conflate().collect { (left, _) ->
                 if (left > 0) setForeground(getForegroundInfo())
+                // Чаще Android обновлять уведомление не даёт.
+                delay(1000)
             }
         } catch (e: CancellationException) {
             throw e

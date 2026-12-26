@@ -11,3 +11,6 @@ keystore.properties
 
 # Личная копия инструкции, общая лежит в docs
 /Инструкция.html
+
+# Собранная TDLib: лежит на странице Releases, как собрать — в README
+/app/src/main/jniLibs/

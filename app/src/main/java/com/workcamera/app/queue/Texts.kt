@@ -33,6 +33,31 @@ fun takenText(shots: List<Shot>, zone: ZoneId = ZoneId.systemDefault()): String 
 private fun Long.toMinute(zone: ZoneId): ZonedDateTime =
     Instant.ofEpochMilli(this).atZone(zone).truncatedTo(ChronoUnit.MINUTES)
 
+/** «3 фото», «1 видео», «2 фото и 1 видео». */
+fun mediaText(shots: List<Shot>): String {
+    val videos = shots.count { it.video }
+    val photos = shots.size - videos
+    return listOfNotNull("$photos фото".takeIf { photos > 0 }, "$videos видео".takeIf { videos > 0 })
+        .joinToString(" и ")
+}
+
+/** «0:07», «12:40», «1:02:03». */
+fun durationText(seconds: Int): String {
+    val minutes = seconds / 60
+    val tail = "%02d:%02d".format(minutes % 60, seconds % 60)
+    return if (minutes >= 60) "${minutes / 60}:$tail" else tail.removePrefix("0")
+}
+
+/** «640 КБ», «85 МБ», «1,9 ГБ». Число и единица всегда на одной строке. */
+fun sizeText(bytes: Long): String {
+    val megabytes = bytes / (1024.0 * 1024.0)
+    return when {
+        megabytes < 1 -> "${bytes / 1024}\u00A0КБ"
+        megabytes < 1000 -> "${megabytes.toInt()}\u00A0МБ"
+        else -> "%.1f\u00A0ГБ".format(java.util.Locale.ROOT, megabytes / 1024).replace('.', ',')
+    }
+}
+
 /** «1 снимок», «3 снимка», «11 снимков». */
 fun shotsText(count: Int): String {
     val word = when {

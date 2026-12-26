@@ -7,106 +7,114 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.workcamera.app.App
-import com.workcamera.app.settings.Connection
-import com.workcamera.app.telegram.ChatInfo
-import com.workcamera.app.telegram.FailReason
-import com.workcamera.app.telegram.TgResult
-import com.workcamera.app.telegram.extractToken
+import com.workcamera.app.telegram.Group
+import com.workcamera.app.telegram.TdError
 import kotlinx.coroutines.launch
 
-/** Три шага подключения: бот, группа, проверка связи. */
+/** Подключение к Telegram: ключи, вход, группа, проверка связи. */
 class SetupViewModel(application: Application) : AndroidViewModel(application) {
 
-    enum class Step { BOT, GROUP, CHECK }
+    enum class Step { KEYS, SIGN_IN, GROUP, CHECK }
 
     /** Итог последнего действия, показывается под кнопками своего шага. */
     data class Note(val step: Step, val text: String, val good: Boolean = false)
 
     private val app = application as App
-    val settings = app.settings.state
+    val signIn = app.account.state
+    val online = app.account.online
+    val secrets = app.secrets.state
 
     var busy by mutableStateOf<Step?>(null)
         private set
     var note by mutableStateOf<Note?>(null)
         private set
-    var groups by mutableStateOf(emptyList<ChatInfo>())
+
+    /** Null, пока список не загружен. */
+    var groups by mutableStateOf<List<Group>?>(null)
+        private set
+    var chosen by mutableStateOf<Group?>(null)
         private set
 
-    fun saveToken(text: String) = run(Step.BOT) {
-        val token = extractToken(text) ?: return@run Note(
-            Step.BOT,
-            "Токен не скопирован. Откройте ответ BotFather, нажмите на токен и вернитесь сюда. " +
-                "Он выглядит так: цифры, двоеточие и длинный набор букв.",
-        )
-        when (val bot = app.telegram.getMe(token)) {
-            is TgResult.Fail -> Note(Step.BOT, bot.text)
-            is TgResult.Ok -> {
-                val old = app.settings.current()
-                val same = old?.takeIf { it.token == token }
-                app.settings.save(same ?: Connection(token, bot.value.username))
-                groups = emptyList()
-                resume()
-                null
-            }
+    fun useKeys(apiId: String, apiHash: String) = run(Step.KEYS) {
+        val id = apiId.trim().toIntOrNull()
+        val hash = apiHash.trim().lowercase()
+        if (id == null || !Regex("[0-9a-f]{32}").matches(hash)) {
+            return@run Note(Step.KEYS, "Проверьте ключи: api_id — это число, api_hash — 32 знака, цифры и буквы от a до f.")
         }
+        app.account.useKeys(id, hash)
+        null
     }
 
-    fun findGroups() = run(Step.GROUP) {
-        val connection = app.settings.current() ?: return@run null
-        when (val found = app.telegram.findGroups(connection.token)) {
-            is TgResult.Fail -> Note(Step.GROUP, found.text)
-            is TgResult.Ok -> {
-                groups = found.value
-                if (groups.isEmpty()) {
-                    Note(
-                        Step.GROUP,
-                        "Группа пока не найдена. Добавьте бота в группу. Если он там уже есть, " +
-                            "напишите в группе /start@${connection.botName} и нажмите «Найти группу» ещё раз.",
-                    )
-                } else {
-                    null
-                }
-            }
-        }
+    fun sendPhone(phone: String) = run(Step.SIGN_IN) {
+        app.account.sendPhone("+" + phone.filter { it.isDigit() })
+        null
     }
 
-    fun chooseGroup(chat: ChatInfo) = run(Step.GROUP) {
-        app.settings.current()?.let { app.settings.save(it.copy(chatId = chat.id, chatTitle = chat.title)) }
-        groups = emptyList()
+    fun sendCode(code: String) = run(Step.SIGN_IN) {
+        app.account.sendCode(code.filter { it.isLetterOrDigit() })
+        null
+    }
+
+    fun resendCode() = run(Step.SIGN_IN) {
+        app.account.resendCode()
+        Note(Step.SIGN_IN, "Telegram отправил код ещё раз.", good = true)
+    }
+
+    fun sendEmail(email: String) = run(Step.SIGN_IN) {
+        app.account.sendEmail(email.trim())
+        null
+    }
+
+    fun sendEmailCode(code: String) = run(Step.SIGN_IN) {
+        app.account.sendEmailCode(code.trim())
+        null
+    }
+
+    fun sendPassword(password: String) = run(Step.SIGN_IN) {
+        app.account.sendPassword(password)
+        null
+    }
+
+    fun signOut() = run(Step.SIGN_IN) {
+        groups = null
+        chosen = null
+        app.account.signOut()
+        null
+    }
+
+    fun loadGroups() = run(Step.GROUP) {
+        groups = app.groups.list()
+        null
+    }
+
+    fun createGroup(title: String) = run(Step.GROUP) {
+        chosen = app.groups.create(title.trim())
         resume()
         null
     }
 
-    fun check() = run(Step.CHECK) {
-        val first = sendTest()
-        val result = if (first is TgResult.Fail && first.reason == FailReason.GROUP_MOVED) {
-            app.settings.current()?.let { app.settings.save(it.copy(chatId = first.newChatId)) }
-            sendTest()
+    fun choose(group: Group) = run(Step.GROUP) {
+        app.groups.choose(group)
+        chosen = group
+        resume()
+        null
+    }
+
+    /** Обновляет сведения о выбранной группе: закрыта ли она и сколько в ней людей. */
+    fun refreshChosen() = run(Step.GROUP) {
+        chosen = app.groups.chosen()
+        if (chosen == null && secrets.value?.chatId != null) {
+            Note(Step.GROUP, "Группа недоступна: её удалили или вы из неё вышли. Выберите другую.")
         } else {
-            first
-        }
-        when (result) {
-            null -> null
-            is TgResult.Fail -> Note(Step.CHECK, result.text)
-            is TgResult.Ok -> {
-                resume()
-                Note(
-                    Step.CHECK,
-                    "Всё работает. В группе «${settings.value.connection?.chatTitle}» появилось проверочное сообщение.",
-                    good = true,
-                )
-            }
+            null
         }
     }
 
-    private suspend fun sendTest(): TgResult<Unit>? {
-        val connection = app.settings.current() ?: return null
-        val chatId = connection.chatId ?: return null
-        return app.telegram.sendText(
-            connection.token,
-            chatId,
-            "Проверка связи: всё работает. Сюда будут приходить снимки из «Рабочей камеры».",
-        )
+    fun check() = run(Step.CHECK) {
+        val failure = app.courier.sendText("Проверка связи: всё работает. Сюда будут приходить фото и видео из «Рабочей камеры».")
+        if (failure != null) return@run Note(Step.CHECK, failure.message)
+        resume()
+        Note(Step.CHECK, "Всё работает. В группе появилось проверочное сообщение.", good = true)
     }
 
     /** Настройки изменились: прошлая ошибка могла исчезнуть, пробуем отправить накопившееся. */
@@ -122,6 +130,8 @@ class SetupViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             try {
                 note = action()
+            } catch (e: TdError) {
+                note = Note(step, signInText(e))
             } finally {
                 busy = null
             }

@@ -19,17 +19,18 @@ import java.io.FileOutputStream
 import java.io.IOException
 import kotlin.math.max
 
-/** Кадр, который камера сейчас записывает. */
-class Frame(val file: File, val takenAt: Long)
+/** Файл, который камера записывает сейчас или уже дописала. */
+class Frame(val file: File, val takenAt: Long, val video: Boolean)
 
-/** Принимает кадры от камеры, готовит их для Telegram и кладёт к ещё не отправленным снимкам. */
-class PhotoIntake(private val queue: QueueStore, private val scope: CoroutineScope) {
+/** Принимает фото и видео от камеры, готовит их для Telegram и кладёт к ещё не отправленным снимкам. */
+class MediaIntake(private val queue: QueueStore, private val reader: MediaReader, private val scope: CoroutineScope) {
 
     // По одному за раз: порядок сохраняется, а в памяти не бывает двух больших картинок сразу.
     private val oneByOne = Dispatchers.IO.limitedParallelism(1)
 
     // Список составляется до первого снимка, поэтому файлы работающей камеры сюда не попадут.
-    private val leftovers = queue.leftoverIncoming().map { (file, takenAt) -> Frame(file, takenAt) }
+    private val leftovers = queue.leftoverIncoming()
+        .map { (file, takenAt) -> Frame(file, takenAt, video = file.extension == "mp4") }
 
     private val _pending = MutableStateFlow(leftovers)
 
@@ -41,9 +42,19 @@ class PhotoIntake(private val queue: QueueStore, private val scope: CoroutineSco
         leftovers.forEach { captured(it, onError = {}) }
     }
 
-    fun begin(): Frame {
+    fun beginPhoto(): Frame = newFrame(video = false).also { frame -> _pending.update { it + frame } }
+
+    /** Ролик попадёт в [pending], только когда запись закончится: см. [recorded]. */
+    fun beginVideo(): Frame = newFrame(video = true)
+
+    fun recorded(frame: Frame, onError: () -> Unit) {
+        _pending.update { it + frame }
+        captured(frame, onError)
+    }
+
+    private fun newFrame(video: Boolean): Frame {
         val now = System.currentTimeMillis()
-        return Frame(queue.newIncomingFile(now), now).also { frame -> _pending.update { it + frame } }
+        return Frame(queue.newIncomingFile(now, video), now, video)
     }
 
     /** Ждёт, пока станут готовы все кадры, снятые до указанного момента. */
@@ -56,7 +67,7 @@ class PhotoIntake(private val queue: QueueStore, private val scope: CoroutineSco
     fun captured(frame: Frame, onError: () -> Unit) {
         scope.launch(oneByOne) {
             try {
-                accept(frame.file, frame.takenAt)
+                if (frame.video) acceptVideo(frame) else acceptPhoto(frame)
             } catch (_: IOException) {
                 // Обычно нет места. Сырой кадр остаётся на диске, обработаем при следующем запуске.
                 onError()
@@ -71,14 +82,26 @@ class PhotoIntake(private val queue: QueueStore, private val scope: CoroutineSco
         _pending.update { it - frame }
     }
 
-    private fun accept(raw: File, takenAt: Long) {
-        val shot = queue.newShot(takenAt)
+    private fun acceptPhoto(frame: Frame) {
+        val shot = queue.newShot(frame.takenAt, video = false)
         val target = queue.fileOf(shot)
         val temp = File(target.path + ".tmp")
-        if (!prepare(raw, temp)) raw.copyTo(temp, overwrite = true)
+        if (!prepare(frame.file, temp)) frame.file.copyTo(temp, overwrite = true)
         if (!temp.renameTo(target)) throw IOException("rename failed")
         queue.addToDraft(shot)
-        raw.delete()
+        frame.file.delete()
+    }
+
+    private fun acceptVideo(frame: Frame) {
+        if (!reader.playable(frame.file)) {
+            // Запись оборвалась раньше, чем файл дописался. Восстановить его нельзя.
+            frame.file.delete()
+            throw IOException("broken video")
+        }
+        val shot = queue.newShot(frame.takenAt, video = true)
+        if (!frame.file.renameTo(queue.fileOf(shot))) throw IOException("rename failed")
+        reader.makeCover(shot)
+        queue.addToDraft(shot)
     }
 
     /**

@@ -20,9 +20,9 @@ android {
         applicationId = "com.workcamera.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
-        buildConfigField("String", "TELEGRAM_URL", "\"https://api.telegram.org\"")
+        versionCode = 2
+        versionName = "2.0"
+        buildConfigField("boolean", "TEST_SERVERS", "false")
     }
 
     signingConfigs {
@@ -39,14 +39,17 @@ android {
     buildTypes {
         debug {
             applicationIdSuffix = ".debug"
-            // Проверка на эмуляторе с поддельным сервером:
-            // gradlew assembleDebug -PtelegramUrl=http://10.0.2.2:8099
-            providers.gradleProperty("telegramUrl").orNull?.let {
-                buildConfigField("String", "TELEGRAM_URL", "\"$it\"")
+            ndk.abiFilters += "x86_64"
+            // Тестовые серверы Telegram: gradlew assembleDebug -PtestServers
+            if (providers.gradleProperty("testServers").isPresent) {
+                buildConfigField("boolean", "TEST_SERVERS", "true")
             }
+            // Экраны без аккаунта, с поддельным Telegram внутри: gradlew assembleDebug -Pdemo
+            buildConfigField("boolean", "DEMO", providers.gradleProperty("demo").isPresent.toString())
         }
         release {
             isMinifyEnabled = false
+            ndk.abiFilters += listOf("arm64-v8a", "armeabi-v7a")
             signingConfig = signingConfigs.findByName("release")
         }
     }
@@ -67,6 +70,8 @@ android {
 
     packaging {
         resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        // Сжатая библиотека Telegram делает файл установки вдвое меньше.
+        jniLibs.useLegacyPackaging = true
     }
 }
 
@@ -87,14 +92,13 @@ dependencies {
 
     implementation(libs.camera.camera2)
     implementation(libs.camera.lifecycle)
+    implementation(libs.camera.video)
     implementation(libs.camera.view)
     implementation(libs.exifinterface)
     implementation(libs.work.runtime)
 
-    implementation(libs.okhttp)
     implementation(libs.serialization.json)
     implementation(libs.coroutines.android)
 
     testImplementation(libs.junit)
-    testImplementation(libs.mockwebserver)
 }

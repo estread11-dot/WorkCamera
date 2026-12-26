@@ -67,6 +67,22 @@ class TextsTest {
     }
 
     @Test
+    fun `media, duration and size are readable`() {
+        val photo = Shot("p", 0)
+        val video = Shot("v", 0, video = true)
+        assertEquals("3 фото", mediaText(listOf(photo, photo, photo)))
+        assertEquals("1 видео", mediaText(listOf(video)))
+        assertEquals("2 фото и 1 видео", mediaText(listOf(photo, video, photo)))
+
+        assertEquals(listOf("0:07", "12:40", "1:02:03"), listOf(7, 760, 3723).map(::durationText))
+        val megabyte = 1024L * 1024
+        assertEquals(
+            listOf("640\u00A0КБ", "85\u00A0МБ", "1,9\u00A0ГБ"),
+            listOf(640 * 1024L, 85 * megabyte, 1950 * megabyte).map(::sizeText),
+        )
+    }
+
+    @Test
     fun `russian plural forms`() {
         val expected = mapOf(
             1 to "1 снимок", 2 to "2 снимка", 4 to "4 снимка", 5 to "5 снимков", 11 to "11 снимков",

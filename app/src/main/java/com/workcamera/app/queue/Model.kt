@@ -2,9 +2,9 @@ package com.workcamera.app.queue
 
 import kotlinx.serialization.Serializable
 
-/** Один снимок. Сам файл лежит во внутренней памяти приложения под именем `<id>.jpg`. */
+/** Одно фото или видео. Сам файл лежит во внутренней памяти приложения. */
 @Serializable
-data class Shot(val id: String, val takenAt: Long)
+data class Shot(val id: String, val takenAt: Long, val video: Boolean = false)
 
 @Serializable
 enum class BatchStatus {
@@ -12,12 +12,9 @@ enum class BatchStatus {
 
     /** Telegram отказался принять снимок. Файл сохранён, решение за пользователем. */
     FAILED,
-
-    /** Telegram подтвердил приём, осталось удалить файлы. */
-    SENT,
 }
 
-/** То, что уходит в группу одним сообщением: одно фото или альбом до 10 фото. */
+/** То, что уходит в группу одним сообщением: один снимок или альбом до 10 фото и видео. */
 @Serializable
 data class Batch(
     val id: String,
@@ -31,7 +28,7 @@ data class Batch(
 
 /** Причина, по которой стоит вся очередь: пока её не устранить, пробовать снова бесполезно. */
 @Serializable
-enum class Problem { NOT_CONFIGURED, BAD_TOKEN, NO_GROUP, NO_RIGHTS }
+enum class Problem { NOT_CONFIGURED, SIGNED_OUT, NO_GROUP, NO_RIGHTS }
 
 @Serializable
 data class QueueData(
@@ -39,6 +36,9 @@ data class QueueData(
     val draft: List<Shot> = emptyList(),
     val note: String = "",
     val batches: List<Batch> = emptyList(),
+
+    /** Уже в группе, осталось стереть с телефона. */
+    val sent: List<Shot> = emptyList(),
     val problem: Problem? = null,
 ) {
     val waiting: List<Batch> get() = batches.filter { it.status == BatchStatus.WAITING }
@@ -47,7 +47,7 @@ data class QueueData(
 
 fun List<Batch>.shotCount(): Int = sumOf { it.shots.size }
 
-/** Больше десяти фото в одном альбоме Telegram не принимает. */
+/** Больше десяти снимков в одном альбоме Telegram не принимает. */
 const val ALBUM_MAX = 10
 
 /** Делит снимки на альбомы так, чтобы в хвосте не остался одинокий снимок. */

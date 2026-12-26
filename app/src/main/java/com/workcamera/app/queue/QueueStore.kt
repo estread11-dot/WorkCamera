@@ -24,16 +24,23 @@ class QueueStore(private val root: File) {
     private val photos = File(root, "photos")
     private val incoming = File(root, "incoming")
     private val stateFile = File(root, "queue.json")
-    private val json = Json { ignoreUnknownKeys = true }
+    private val json = Json {
+        ignoreUnknownKeys = true
+        coerceInputValues = true
+    }
     private val lock = Any()
 
     private val _state = MutableStateFlow(load())
     val state: StateFlow<QueueData> = _state.asStateFlow()
 
-    fun fileOf(shot: Shot): File = File(photos, "${shot.id}.jpg")
+    fun fileOf(shot: Shot): File = File(photos, "${shot.id}.${if (shot.video) VIDEO else PHOTO}")
 
-    /** Сюда камера пишет сырой кадр, до обработки. Время съёмки хранится в имени файла. */
-    fun newIncomingFile(takenAt: Long): File = File(incoming, "$takenAt-${newId()}.jpg")
+    /** Маленькая картинка для видео: её видно на экране и в группе до начала просмотра. */
+    fun coverOf(shot: Shot): File = File(photos, "${shot.id}.$COVER")
+
+    /** Сюда камера пишет сырой кадр или ролик, до обработки. Время съёмки хранится в имени файла. */
+    fun newIncomingFile(takenAt: Long, video: Boolean): File =
+        File(incoming, "$takenAt-${newId()}.${if (video) VIDEO else PHOTO}")
 
     /** Сырые кадры, которые не успели обработать до закрытия приложения. */
     fun leftoverIncoming(): List<Pair<File, Long>> {
@@ -45,7 +52,7 @@ class QueueStore(private val root: File) {
         return complete.map { (file, takenAt) -> file to takenAt!! }.sortedBy { it.second }
     }
 
-    fun newShot(takenAt: Long) = Shot(newId(), takenAt)
+    fun newShot(takenAt: Long, video: Boolean) = Shot(newId(), takenAt, video)
 
     fun addToDraft(shot: Shot) = update { data ->
         data.copy(draft = (data.draft + shot).sortedBy { it.takenAt })
@@ -53,7 +60,7 @@ class QueueStore(private val root: File) {
 
     fun removeFromDraft(shotId: String) {
         val shot = _state.value.draft.find { it.id == shotId } ?: return
-        fileOf(shot).delete()
+        erase(shot)
         update { data -> data.copy(draft = data.draft.filter { it.id != shotId }) }
     }
 
@@ -81,15 +88,21 @@ class QueueStore(private val root: File) {
 
     fun nextWaiting(): Batch? = _state.value.batches.firstOrNull { it.status == BatchStatus.WAITING }
 
-    /** Telegram подтвердил приём: теперь файлы можно и нужно стереть. */
-    fun markSent(batchId: String) {
-        val batch = _state.value.batches.find { it.id == batchId } ?: return
+    /** Telegram подтвердил приём этих снимков: теперь файлы можно и нужно стереть. */
+    fun markSent(batchId: String, shotIds: Set<String>) {
         // Сначала отметка на диске: если приложение оборвётся здесь, повторной отправки не будет.
-        replace(batchId) { it.copy(status = BatchStatus.SENT) }
-        batch.shots.forEach { fileOf(it).delete() }
         update { data ->
-            data.copy(batches = data.batches.filter { it.id != batchId }, problem = null)
+            val (sent, left) = data.batches.find { it.id == batchId }?.shots.orEmpty().partition { it.id in shotIds }
+            data.copy(
+                batches = data.batches
+                    .map { if (it.id == batchId) it.copy(shots = left) else it }
+                    .filter { it.shots.isNotEmpty() },
+                sent = data.sent + sent,
+                problem = null,
+            )
         }
+        _state.value.sent.forEach(::erase)
+        update { it.copy(sent = emptyList()) }
     }
 
     fun markFailed(batchId: String, error: String) =
@@ -105,7 +118,7 @@ class QueueStore(private val root: File) {
     /** Удаление по решению пользователя: снимки пропадут, в Telegram они не попали. */
     fun deleteBatch(batchId: String) {
         val batch = _state.value.batches.find { it.id == batchId } ?: return
-        batch.shots.forEach { fileOf(it).delete() }
+        batch.shots.forEach(::erase)
         update { data -> data.copy(batches = data.batches.filter { it.id != batchId }) }
     }
 
@@ -159,18 +172,23 @@ class QueueStore(private val root: File) {
     }
 
     private fun recover(saved: QueueData): QueueData {
-        val (sent, unsent) = saved.batches.partition { it.status == BatchStatus.SENT }
-        sent.flatMap { it.shots }.forEach { fileOf(it).delete() }
-        val data = withoutMissingFiles(saved.copy(batches = unsent))
+        saved.sent.forEach(::erase)
+        val data = withoutMissingFiles(saved.copy(sent = emptyList()))
 
-        val files = photos.listFiles().orEmpty()
-        files.filter { it.extension != "jpg" }.forEach { it.delete() }
         val known = (data.draft + data.batches.flatMap { it.shots }).mapTo(HashSet()) { it.id }
-        val lost = files
-            .filter { it.extension == "jpg" && it.nameWithoutExtension !in known }
-            .map { Shot(it.nameWithoutExtension, it.lastModified()) }
+        val (media, other) = photos.listFiles().orEmpty().partition { it.extension == PHOTO || it.extension == VIDEO }
+        val lost = media
+            .filter { it.nameWithoutExtension !in known }
+            .map { Shot(it.nameWithoutExtension, it.lastModified(), video = it.extension == VIDEO) }
+        val alive = known + lost.map { it.id }
+        other.filter { it.extension != COVER || it.nameWithoutExtension !in alive }.forEach { it.delete() }
         if (lost.isEmpty()) return data
         return data.copy(draft = (data.draft + lost).sortedBy { it.takenAt })
+    }
+
+    private fun erase(shot: Shot) {
+        fileOf(shot).delete()
+        coverOf(shot).delete()
     }
 
     private fun withoutMissingFiles(data: QueueData): QueueData {
@@ -184,4 +202,10 @@ class QueueStore(private val root: File) {
     }
 
     private fun newId() = UUID.randomUUID().toString()
+
+    private companion object {
+        const val PHOTO = "jpg"
+        const val VIDEO = "mp4"
+        const val COVER = "cover"
+    }
 }

@@ -1,8 +1,5 @@
 package com.workcamera.app.queue
 
-import com.workcamera.app.telegram.FailReason
-import com.workcamera.app.telegram.TelegramApi
-import com.workcamera.app.telegram.TgResult
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -10,17 +7,40 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-/** Куда отправлять. */
-data class Destination(val token: String, val chatId: Long)
+/** Доставляет снимки в группу. */
+interface Courier {
+    /** [onProgress] получает проценты от 0 до 100. */
+    suspend fun deliver(batch: Batch, caption: String, onProgress: (Int) -> Unit): Delivery
+}
+
+/** Итог попытки. В альбоме часть снимков может дойти, а часть — нет. */
+data class Delivery(val sent: Set<String>, val failure: Failure? = null)
+
+data class Failure(val reason: Reason, val text: String = "", val retryAfterSeconds: Int = 0) {
+    enum class Reason {
+        /** Нет связи с Telegram. */
+        NETWORK,
+
+        /** Telegram просит подождать. */
+        BUSY,
+
+        /** Стоит вся очередь, пока пользователь не вмешается: см. [Problem]. */
+        NOT_CONFIGURED,
+        SIGNED_OUT,
+        NO_GROUP,
+        NO_RIGHTS,
+
+        /** Telegram отказался принять именно эти снимки. */
+        REJECTED,
+    }
+}
 
 data class Sending(val batchId: String, val percent: Int)
 
 /** Отправляет очередь по порядку, пока она не опустеет или пока не случится сбой. */
 class UploadEngine(
     private val queue: QueueStore,
-    private val api: TelegramApi,
-    private val destination: suspend () -> Destination?,
-    private val onGroupMoved: suspend (newChatId: Long) -> Unit,
+    private val courier: Courier,
     private val pause: suspend (millis: Long) -> Unit = { delay(it) },
 ) {
     enum class Outcome {
@@ -50,42 +70,32 @@ class UploadEngine(
         var stalls = 0
         while (true) {
             val batch = queue.nextWaiting() ?: return Outcome.DONE
-            val target = destination() ?: return blocked(Problem.NOT_CONFIGURED)
-            val files = batch.shots.map(queue::fileOf)
-            if (files.any { !it.exists() }) {
+            if (batch.shots.any { !queue.fileOf(it).exists() }) {
                 queue.dropMissingFiles()
                 continue
             }
 
             _sending.value = Sending(batch.id, 0)
-            val result = api.sendPhotos(target.token, target.chatId, files, captionOf(batch)) { sent, total ->
-                _sending.value = Sending(batch.id, if (total > 0) (sent * 100 / total).toInt() else 0)
+            val delivery = courier.deliver(batch, captionOf(batch)) { _sending.value = Sending(batch.id, it) }
+            if (delivery.sent.isNotEmpty()) {
+                queue.markSent(batch.id, delivery.sent)
+                stalls = 0
             }
-            when (result) {
-                is TgResult.Ok -> {
-                    queue.markSent(batch.id)
-                    stalls = 0
-                }
 
-                is TgResult.Fail -> when (result.reason) {
-                    FailReason.NETWORK -> return Outcome.RETRY
-                    FailReason.BUSY -> {
-                        if (result.retryAfterSeconds !in 1..MAX_PAUSE_SECONDS || ++stalls > MAX_STALLS) {
-                            return Outcome.RETRY
-                        }
-                        pause(result.retryAfterSeconds * 1000L)
+            val failure = delivery.failure ?: continue
+            when (failure.reason) {
+                Failure.Reason.NETWORK -> return Outcome.RETRY
+                Failure.Reason.BUSY -> {
+                    if (failure.retryAfterSeconds !in 1..MAX_PAUSE_SECONDS || ++stalls > MAX_STALLS) {
+                        return Outcome.RETRY
                     }
-
-                    FailReason.GROUP_MOVED -> {
-                        if (++stalls > MAX_STALLS) return Outcome.RETRY
-                        onGroupMoved(checkNotNull(result.newChatId))
-                    }
-
-                    FailReason.BAD_TOKEN -> return blocked(Problem.BAD_TOKEN)
-                    FailReason.NO_GROUP -> return blocked(Problem.NO_GROUP)
-                    FailReason.NO_RIGHTS -> return blocked(Problem.NO_RIGHTS)
-                    FailReason.REJECTED -> queue.markFailed(batch.id, result.description)
+                    pause(failure.retryAfterSeconds * 1000L)
                 }
+                Failure.Reason.NOT_CONFIGURED -> return blocked(Problem.NOT_CONFIGURED)
+                Failure.Reason.SIGNED_OUT -> return blocked(Problem.SIGNED_OUT)
+                Failure.Reason.NO_GROUP -> return blocked(Problem.NO_GROUP)
+                Failure.Reason.NO_RIGHTS -> return blocked(Problem.NO_RIGHTS)
+                Failure.Reason.REJECTED -> queue.markFailed(batch.id, failure.text)
             }
         }
     }
