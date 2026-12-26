@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Только в отладочной сборке: поддельный сервер на компьютере работает без шифрования. -->
+    <application android:usesCleartextTraffic="true" />
+</manifest>

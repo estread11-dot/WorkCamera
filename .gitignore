@@ -1,0 +1,13 @@
+.gradle/
+.kotlin/
+.idea/
+build/
+local.properties
+*.apk
+
+# Ключ подписи и его пароль: не публиковать
+keystore/
+keystore.properties
+
+# Личная копия инструкции, общая лежит в docs
+/Инструкция.html
